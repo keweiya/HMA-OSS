@@ -1,10 +1,14 @@
-name: Build upstream Quarry
-run-name: "Quarry ${{ inputs.identity_mode || 'compat' }} build #${{ github.run_number }}"
+name: Build resolved Quarry
+run-name: "Quarry ${{ inputs.upstream_ref || 'PR validation' }} · ${{ inputs.identity_mode || 'compat' }}${{ inputs.include_debug && ' · debug' || '' }}"
 on:
   workflow_dispatch:
     inputs:
       upstream_ref:
         description: 'Upstream tag or commit; empty = latest stable release'
+        type: string
+        default: ''
+      upstream_sha:
+        description: 'Resolved upstream SHA from launch workflow; normally leave empty'
         type: string
         default: ''
       include_debug:
@@ -28,9 +32,6 @@ on:
         description: 'Existing tag: publish separate revision, never overwrite original'
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths: ['.github/workflows/**', 'scripts/**', 'tests/**', 'assets/**', 'branding.properties']
   pull_request:
     paths: ['.github/workflows/**', 'scripts/**', 'tests/**', 'assets/**', 'branding.properties']
 permissions:
@@ -60,8 +61,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_REF: ${{ inputs.upstream_ref }}
+          EXPECTED_SHA: ${{ inputs.upstream_sha }}
           IDENTITY_MODE: ${{ inputs.identity_mode || 'compat' }}
-        run: python3 scripts/prepare.py --ref "$REQUESTED_REF" --output provenance.json
+        run: python3 scripts/prepare.py --ref "$REQUESTED_REF" --sha "$EXPECTED_SHA" --output provenance.json
       - uses: actions/checkout@v7
         with:
           repository: frknkrc44/HMA-OSS

@@ -14,6 +14,7 @@ def gh_json(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--ref', default='')
+    p.add_argument('--sha', default='', help='Pinned SHA resolved by launch workflow')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     ref = args.ref or gh_json('repos/frknkrc44/HMA-OSS/releases/latest')['tag_name']
@@ -22,6 +23,8 @@ def main():
     revision = gh_json('repos/frknkrc44/HMA-OSS/commits/' + ref)['sha']
     if not re.fullmatch(r'[a-f0-9]{40}', revision):
         raise ValueError('Invalid upstream commit SHA')
+    if args.sha and args.sha != revision:
+        raise ValueError('Upstream ref moved after version resolution; rerun launcher')
     data = {'upstreamRef': ref, 'upstreamSha': revision,
             'configSha': os.environ.get('GITHUB_SHA', ''),
             'buildRun': os.environ.get('GITHUB_RUN_ID', 'local'),

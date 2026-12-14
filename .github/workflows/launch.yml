@@ -1,0 +1,73 @@
+name: Build upstream Quarry
+run-name: "Resolve Quarry ${{ inputs.upstream_ref || 'latest release' }} · ${{ inputs.identity_mode || 'compat' }}"
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag/commit; empty = latest stable release'
+        type: string
+        default: ''
+      identity_mode:
+        description: 'compat = installed identity; minimal = test upstream namespaces'
+        type: choice
+        options: [compat, minimal]
+        default: compat
+      include_debug:
+        description: 'Also build debug packages'
+        type: boolean
+        default: false
+      publish:
+        description: 'Publish complete release; minimal remains artifact-only'
+        type: boolean
+        default: false
+      promote:
+        description: 'Promote strictly newer compatible build to Latest'
+        type: boolean
+        default: false
+      allow_replace:
+        description: 'Publish separate revision if version already exists'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/**', 'scripts/**', 'tests/**', 'assets/**', 'branding.properties']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve latest version and immutable SHA
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_REF: ${{ inputs.upstream_ref }}
+          IDENTITY_MODE: ${{ inputs.identity_mode || 'compat' }}
+        run: python3 scripts/prepare.py --ref "$REQUESTED_REF" --output provenance.json
+      - name: Launch version-named build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_REF: ${{ github.ref_name }}
+          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          MODE: ${{ inputs.identity_mode || 'compat' }}
+          INCLUDE_DEBUG: ${{ inputs.include_debug || false }}
+          PUBLISH: ${{ inputs.publish || false }}
+          PROMOTE: ${{ inputs.promote || false }}
+          ALLOW_REPLACE: ${{ inputs.allow_replace || false }}
+        run: |
+          gh workflow run build.yml --repo "$GH_REPO" --ref "$BUILD_REF" \
+            -f upstream_ref="$UPSTREAM_REF" -f upstream_sha="$UPSTREAM_SHA" \
+            -f identity_mode="$MODE" -F include_debug="$INCLUDE_DEBUG" \
+            -F publish="$PUBLISH" -F promote="$PROMOTE" -F allow_replace="$ALLOW_REPLACE"
+          {
+            echo "### Quarry $UPSTREAM_REF · $MODE"
+            echo "Upstream commit: $UPSTREAM_SHA"
+            echo "[Open version-named build runs](https://github.com/$GH_REPO/actions/workflows/build.yml)"
+          } >> "$GITHUB_STEP_SUMMARY"

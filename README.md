@@ -15,7 +15,9 @@
 | `promote` | false | 明确请求设为 Latest，且必须高于当前正式版并身份一致 |
 | `allow_replace` | false | 同版本已发布时创建独立 revision，不覆盖旧附件 |
 
-push 会运行兼容模式构建与产物验证，但不自动发布。PR 只执行无密钥的测试和补丁预检查。不配置定时任务。
+入口先解析版本，再触发实际构建 **Build resolved Quarry**，任务列表显示 `Quarry oss-179 · compat` 或 `Quarry oss-179 · minimal · debug`。GitHub 的 run-name 在启动时确定，所以通过轻量解析入口获得准确版本，而不是把 `latest` 当作版本显示。解析后的 SHA 会再次核对，防止 tag 移动后名称与源码不一致。
+
+push 也通过入口解析最新 Release 后运行兼容模式构建与产物验证，不自动发布。PR 只执行无密钥的测试和补丁预检查。不配置定时任务。
 
 ## 三阶段设计
 
@@ -59,7 +61,7 @@ minimal 并不自动代表可无缝升级：已安装版本使用了重写后的
 - XML 名称通过资源名定位，允许属性顺序变化；保留其余内容。
 - 必需 Gradle 配置按属性定位，匹配次数异常在编译前报出定位原因。
 - 所有补丁仅用于临时检出的源码；生成 patch-report，保护依赖和 wrapper 路径。
-- 图标通过 assets/icon 覆盖，不在 CI 重新绘制。
+- 图标通过 assets/icon 覆盖，不在 CI 重新绘制。原图保存为 assets/icon-source.jpg，来源与 SHA-256 记录在 assets/icon-source.json；原图为 1024×1024 JPEG，缩放至 adaptive icon 中央 64%，为圆形/圆角方形遮罩保留裁切空间。
 - 无法自动兼容任意上游结构变更；遇到真正结构变化会尽早报错，不会静默生成错包。
 
 ## 签名与发布保护
