@@ -2,6 +2,11 @@ __pycache__/
 *.pyc
 source/
 dist/
+raw/
+deliverables/
+provenance.json
+patch-report.json
+upstream-check/
 build.log
 local.properties
 *.jks

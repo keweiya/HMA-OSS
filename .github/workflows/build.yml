@@ -1,141 +1,163 @@
 name: Build upstream Quarry
-run-name: "Quarry upstream build #${{ github.run_number }}"
+run-name: "Quarry ${{ inputs.identity_mode || 'compat' }} build #${{ github.run_number }}"
 on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: 'Upstream tag or commit (empty = latest release)'
-        required: false
-        default: ''
+        description: 'Upstream tag or commit; empty = latest stable release'
         type: string
+        default: ''
+      include_debug:
+        description: 'Also build debug APK and module'
+        type: boolean
+        default: false
+      identity_mode:
+        description: 'compat = published identity; minimal = upstream namespaces (device test first)'
+        type: choice
+        options: [compat, minimal]
+        default: compat
+      publish:
+        description: 'Publish release (minimal mode stays artifact-only)'
+        type: boolean
+        default: false
+      promote:
+        description: 'Promote newer compatible version to Latest'
+        type: boolean
+        default: false
+      allow_replace:
+        description: 'Existing tag: publish separate revision, never overwrite original'
+        type: boolean
+        default: false
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/build.yml'
-      - 'scripts/**'
-      - 'branding.properties'
+    paths: ['.github/workflows/**', 'scripts/**', 'tests/**', 'assets/**', 'branding.properties']
+  pull_request:
+    paths: ['.github/workflows/**', 'scripts/**', 'tests/**', 'assets/**', 'branding.properties']
 permissions:
-  contents: write
+  contents: read
 concurrency:
-  group: quarry-release
+  group: quarry-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+env:
+  JAVA_VERSION: '21'
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.upstream.outputs.sha }}
+      ref: ${{ steps.upstream.outputs.ref }}
     steps:
-      - name: Checkout build configuration
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          path: config
           persist-credentials: false
-      - name: Resolve upstream version
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Resolve immutable upstream commit
         id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_REF: ${{ inputs.upstream_ref }}
-        run: |
-          set -euo pipefail
-          ref="$REQUESTED_REF"
-          if [ -z "$ref" ]; then
-            ref=$(gh api repos/frknkrc44/HMA-OSS/releases/latest --jq .tag_name)
-          fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Checkout pristine upstream sources
-        uses: actions/checkout@v7
+          IDENTITY_MODE: ${{ inputs.identity_mode || 'compat' }}
+        run: python3 scripts/prepare.py --ref "$REQUESTED_REF" --output provenance.json
+      - uses: actions/checkout@v7
         with:
           repository: frknkrc44/HMA-OSS
-          ref: ${{ steps.upstream.outputs.ref }}
+          ref: ${{ steps.upstream.outputs.sha }}
+          path: upstream-check
+          persist-credentials: false
+      - name: Upstream patch and toolchain preflight
+        env:
+          MODE: ${{ inputs.identity_mode || 'compat' }}
+        run: |
+          python3 scripts/apply_branding.py --root upstream-check --mode "$MODE" --java "$JAVA_VERSION" --report patch-report.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-plan
+          path: |
+            provenance.json
+            patch-report.json
+  build:
+    needs: prepare
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: config
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-plan
+          path: raw
+      - uses: actions/checkout@v7
+        with:
+          repository: frknkrc44/HMA-OSS
+          ref: ${{ needs.prepare.outputs.sha }}
           path: source
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - name: Record upstream master for version calculation
+      - name: Preserve upstream version calculation
         working-directory: source
-        run: |
-          set -euo pipefail
-          # Version must be derived from the selected upstream revision, not our CI history.
-          git update-ref refs/remotes/origin/master HEAD
-          echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v6
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
+        run: git update-ref refs/remotes/origin/master HEAD
+      - uses: gradle/actions/wrapper-validation@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '21'
-      - name: Apply package name and launcher icon
-        run: |
-          set -euo pipefail
-          cp config/branding.properties source/branding.properties
-          python3 config/scripts/apply_branding.py --root source
-          python3 config/scripts/apply_branding.py --root source --check
-      - name: Configure persistent signing identity
-        working-directory: source
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Apply bounded patches
+        env:
+          MODE: ${{ inputs.identity_mode || 'compat' }}
+        run: python3 config/scripts/apply_branding.py --root source --mode "$MODE" --java "$JAVA_VERSION" --report raw/patch-report.json
+      - name: Configure pinned signing identity
         env:
           KEYSTORE_B64: ${{ secrets.FORK_KEYSTORE_B64 }}
           STORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
           SIGN_ALIAS: ${{ secrets.FORK_KEY_ALIAS }}
           SIGN_PASSWORD: ${{ secrets.FORK_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          for name in KEYSTORE_B64 STORE_PASSWORD SIGN_ALIAS SIGN_PASSWORD; do
-            if [ -z "${!name}" ]; then
-              echo "::error::Missing signing secret: $name"
-              exit 1
-            fi
-          done
-          umask 077
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/quarry.jks"
-          keytool -list -keystore "$RUNNER_TEMP/quarry.jks" -storepass:env STORE_PASSWORD -alias "$SIGN_ALIAS" >/dev/null
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          def escape(value):
-              return value.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('=', '\\=').replace(':', '\\:').replace(' ', '\\ ')
-          values = {
-              'officialBuild': 'true',
-              'fileDir': os.environ['RUNNER_TEMP'] + '/quarry.jks',
-              'storePassword': os.environ['STORE_PASSWORD'],
-              'keyAlias': os.environ['SIGN_ALIAS'],
-              'keyPassword': os.environ['SIGN_PASSWORD'],
-          }
-          Path('local.properties').write_text(''.join(f'{k}={escape(v)}\n' for k, v in values.items()))
-          PY
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v6
-      - name: Build signed APKs and Zygisk modules
+        run: python3 config/scripts/configure_signing.py source
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - name: Build release and optional debug
         working-directory: source
+        shell: bash
+        env:
+          INCLUDE_DEBUG: ${{ inputs.include_debug || false }}
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleRelease :app:assembleDebug :zygote:assemble --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-      - name: Verify and collect packages
-        env:
-          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
-        run: python3 config/scripts/collect_release.py
-      - name: Upload packages
+          tasks=(:zygote:assembleRelease)
+          if [ "$INCLUDE_DEBUG" = true ]; then tasks+=(:zygote:assembleDebug); fi
+          ./gradlew "${tasks[@]}" --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Stage untouched upstream packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          for pattern in ('app/build/outputs/apk/**/*.apk', 'app/build/outputs/apk/**/output-metadata.json', 'zygote/build/outputs/magisk/**/*.zip', 'app/build/generated/**/translators.json'):
+              for p in Path('source').glob(pattern):
+                  target = Path('raw') / p.relative_to('source')
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(p, target)
+          if not list(Path('raw/app/build/outputs/apk').rglob('*.apk')):
+              raise SystemExit('No manager APK produced')
+          PY
+      - name: Save raw packages before validation and publication
         uses: actions/upload-artifact@v7
         with:
-          name: Quarry-packages
-          path: dist/*
+          name: raw-packages
+          path: raw/
           if-no-files-found: error
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
-        run: |
-          set -euo pipefail
-          tag=$(python3 -c 'import json; print(json.load(open("dist/build-info.json"))["versionName"])')
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" --title "Quarry $tag" --notes-file dist/RELEASE-NOTES.md
-          fi
-          gh release upload "$tag" dist/* --clobber
-          gh release edit "$tag" --notes-file dist/RELEASE-NOTES.md --latest
-          echo "### [Download Quarry $tag](https://github.com/$GH_REPO/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+          retention-days: 30
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/quarry.jks" source/local.properties
       - name: Save build diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -143,9 +165,75 @@ jobs:
           name: build-diagnostics
           path: |
             build.log
+            raw/patch-report.json
             source/**/build/reports/
             source/**/build/outputs/mapping/
           if-no-files-found: ignore
-      - name: Remove signing material
+          retention-days: 7
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: quarry-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: config
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: raw-packages
+          path: raw
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Verify and collect release packages
+        shell: bash
+        env:
+          INCLUDE_DEBUG: ${{ inputs.include_debug || false }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$INCLUDE_DEBUG" = true ]; then args+=(--include-debug); fi
+          python3 config/scripts/collect_release.py --raw raw --dist dist --config config/branding.properties "${args[@]}"
+      - name: Save verified packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: Quarry-packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish complete draft with version and identity guards
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.identity_mode != 'minimal' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PROMOTE: ${{ inputs.promote }}
+          ALLOW_REPLACE: ${{ inputs.allow_replace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$PROMOTE" = true ]; then args+=(--promote); fi
+          if [ "$ALLOW_REPLACE" = true ]; then args+=(--allow-replace); fi
+          python3 config/scripts/publish_release.py --dist dist --repo "$GH_REPO" --publish "${args[@]}"
+      - name: Build summary
         if: always()
-        run: rm -f "$RUNNER_TEMP/quarry.jks" source/local.properties
+        shell: bash
+        env:
+          UPSTREAM_REF: ${{ needs.prepare.outputs.ref }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.sha }}
+          MODE: ${{ inputs.identity_mode || 'compat' }}
+        run: |
+          {
+            echo "### Quarry build"
+            echo "Upstream: $UPSTREAM_REF ($UPSTREAM_SHA)"
+            echo "Identity mode: $MODE"
+            echo 'Verified packages: Actions → Artifacts → Quarry-packages'
+            echo 'Minimal mode is artifact-only until device migration is verified.'
+          } >> "$GITHUB_STEP_SUMMARY"
