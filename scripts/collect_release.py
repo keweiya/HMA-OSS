@@ -35,9 +35,12 @@ for variant in ('release', 'debug'):
     if 'versionName' in info:
         assert info['versionName'] == version and info['versionCode'] == code
     info.update(versionName=version, versionCode=code)
-    cert = subprocess.check_output([str(tools / 'apksigner'), 'verify', '--print-certs', str(apk)], text=True)
-    signer = re.search(r'Signer #1 certificate SHA-256 digest: (\w+)', cert)[1]
-    signers.add(signer)
+    cert = subprocess.check_output([str(tools / 'apksigner'), 'verify', '--print-certs-pem', str(apk)], text=True)
+    # Hash the actual DER certificate, independent of apksigner text labels.
+    import ssl
+    certificates = re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', cert, re.S)
+    assert certificates, f'No PEM certificate in apksigner output:\n{cert}'
+    signers.update(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() for pem in certificates)
     shutil.copy2(apk, dist / f'Quarry-{version}-{variant}.apk')
     modules = list((source / f'zygote/build/outputs/magisk/{variant}').glob('*.zip'))
     assert len(modules) == 1, modules
