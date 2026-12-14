@@ -4,19 +4,18 @@
 Usage: publish_release.py --dist DIR --repo OWNER/REPO [--publish]
                           [--allow-replace] [--promote]
 Default is a read-only preflight/JSON plan. --publish enables mutations.
-The normal tag is versionName. Existing tags/releases are never overwritten:
-without --allow-replace the command fails and recommends CI test artifacts;
-with it, a NEW versionName-quarry-buildRun revision tag is used. A collision
-on that revision also fails. Existing published assets remain untouched.
+Only identityMode=minimal is accepted, with exactly one canonical versionName
+tag/release. --allow-replace updates that same release, including interrupted
+drafts. Before changing assets, preserve old assets and the latest baseline in
+--backup-dir (default: DIST.publish-backup/VERSION). Keep this directory across
+CI runs. No release object is deleted.
 
 Every publication is first a draft, uploads ALL checksum-listed attachments,
-checks the server asset inventory, then publishes. Failed uploads leave a draft
-for inspection (never auto-delete an existing release). All releases explicitly
-use make_latest=false unless --promote passes the live latest identity and
-strictly increasing versionCode checks. Older builds may publish as nonlatest.
-Missing/unreadable build-info on an existing latest, or existing releases with
-no latest baseline, fail closed. Only an HTTP 404 is absence; 403/network/other
-API errors are fatal. --promote bootstraps a repository with no releases.
+checks the server inventory/digests, then publishes. Failed uploads leave a draft
+for recovery. Existing tags are force-updated to the verified configSha commit.
+--promote allows increasing versionCode or the same code and versionName; older
+codes never become Latest. A held baseline survives drafting Latest itself.
+Only HTTP 404 means absence; permission/network/other API errors are fatal.
 Serialize publishers in CI (e.g. GitHub Actions concurrency); the API has no
 compare-and-swap latest pointer, so no client can prevent an external writer
 racing the final mutation. A fresh latest check runs immediately before it.
@@ -120,126 +119,178 @@ def verify_dist(dist):
     return info, sorted(entries) + [sums.name]
 
 
-def latest_baseline(github, repo):
-    prefix = f"repos/{repo}"
-    latest = github.api(f"{prefix}/releases/latest", missing_ok=True)
-    if latest is None:
-        releases = github.api(f"{prefix}/releases?per_page=1")
-        require(isinstance(releases, list), "GitHub releases response must be an array")
-        require(not releases, "Existing releases but no latest build-info baseline; repair latest/baseline before publishing")
-        return None
-    require(isinstance(latest, dict) and not latest.get("draft") and not latest.get("prerelease"), "Invalid GitHub latest release")
-    assets = [a for a in latest.get("assets", []) if a.get("name") == "build-info.json"]
-    require(len(assets) == 1 and assets[0].get("id"), "Latest release is missing a unique build-info.json baseline")
-    raw = github.api(f"{prefix}/releases/assets/{assets[0]['id']}", binary=True)
+def release_info(github, repo, release):
+    assets = [a for a in release.get("assets", []) if a.get("name") == "build-info.json"]
+    require(len(assets) == 1 and assets[0].get("id"), "Release is missing a unique build-info.json baseline")
+    raw = github.api(f"repos/{repo}/releases/assets/{assets[0]['id']}", binary=True)
     try:
-        info = json.loads(raw)
+        info = validate_info(json.loads(raw))
     except (ValueError, TypeError) as exc:
-        raise ReleaseError("Latest build-info.json baseline is invalid JSON") from exc
-    validate_info(info)
-    require(info.get("repository") == repo, "Latest baseline repository mismatch")
+        raise ReleaseError("Release build-info.json baseline is invalid JSON") from exc
+    require(info.get("repository") == repo, "Release baseline repository mismatch")
     return info
+
+
+def latest_baseline(github, repo, recovery=None, own_id=None):
+    latest = github.api(f"repos/{repo}/releases/latest", missing_ok=True)
+    if latest is not None:
+        require(isinstance(latest, dict) and not latest.get("draft") and not latest.get("prerelease"),
+                "Invalid GitHub latest release")
+        live = release_info(github, repo, latest)
+        if recovery is not None:
+            check_identity(live, recovery)
+            # Drafting Latest can reveal an older release; retain the high-water mark.
+            if recovery["versionCode"] > live["versionCode"]:
+                return recovery
+        return live
+    if recovery is not None:
+        return recovery
+    releases = github.api(f"repos/{repo}/releases?per_page=100")
+    require(isinstance(releases, list), "GitHub releases response must be an array")
+    require(not releases or (own_id is not None and all(r.get("id") == own_id and r.get("draft") is True
+                                                       for r in releases)),
+            "Existing releases but no latest build-info baseline; restore --backup-dir before publishing")
+    return None
 
 
 def promotion_check(info, baseline, promote):
     if baseline is not None:
-        # All formal releases share installed identity, including older nonlatest ones.
         check_identity(info, baseline)
         if promote:
-            require(info["versionCode"] > baseline["versionCode"],
-                    f"Latest promotion requires versionCode > {baseline['versionCode']}; got {info['versionCode']}")
+            require(info["versionCode"] > baseline["versionCode"] or
+                    (info["versionCode"] == baseline["versionCode"] and
+                     info["versionName"] == baseline["versionName"]),
+                    f"Latest promotion requires higher versionCode or same versionName/code as {baseline['versionCode']}")
 
 
-def release_tag(github, repo, info, allow_replace):
-    tag = safe_token(info["versionName"])
-    existing = github.api(f"repos/{repo}/releases/tags/{quote(tag, safe='')}", missing_ok=True)
-    # A bare Git tag is protected too, even if no release object exists.
-    ref = github.api(f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}", missing_ok=True)
-    if existing is not None or ref is not None:
-        require(allow_replace,
-                f"Tag {tag!r} already exists; no assets were changed. Use CI test artifacts, "
-                "or --allow-replace to publish a NEW revision tag (never overwrite the original).")
-        tag = safe_token(f"{tag}-quarry-{info['buildRun']}", "revision tag")
-        require(github.api(f"repos/{repo}/releases/tags/{quote(tag, safe='')}", missing_ok=True) is None
-                and github.api(f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}", missing_ok=True) is None,
-                f"Revision tag {tag!r} already exists; use a new buildRun/test artifact")
-    return tag
+def same_version(info, previous):
+    check_identity(info, previous)
+    require(info["versionName"] == previous["versionName"] and info["versionCode"] == previous["versionCode"],
+            "Existing versionName/versionCode differs from replacement")
 
 
-def publish(dist, repo, publish_now=False, allow_replace=False, promote=False, github=None):
+def publish(dist, repo, publish_now=False, allow_replace=False, promote=False, github=None, backup_dir=None):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "Expected --repo OWNER/REPO")
     dist = Path(dist).resolve()
     info, names = verify_dist(dist)
-    require(info.get("identityMode") != "minimal", "identityMode=minimal is artifact-only; formal publication is disabled")
+    require(info.get("identityMode") == "minimal", "Formal publication requires identityMode=minimal")
     require(isinstance(info.get("configSha"), str) and re.fullmatch(r"[0-9a-fA-F]{40}", info["configSha"]),
             "configSha must be the full 40-hex build repository commit SHA")
     require(info["repository"] == repo, "--repo differs from build-info repository")
+    tag = safe_token(info["versionName"])
+    require(info.get("releaseTag", tag) == tag, "build-info releaseTag must equal versionName")
+    backup = Path(backup_dir).resolve() if backup_dir else dist.with_name(dist.name + ".publish-backup") / tag
+    require(backup != dist and dist not in backup.parents, "Backup directory must be outside dist")
+    state_path = backup / "state.json"
+    state = load_json(state_path) if state_path.exists() else None
+    if state is not None:
+        require(state.get("repository") == repo and state.get("tag") == tag, "Backup repository/tag mismatch")
+        same_version(info, state["info"])
+        if state.get("baseline") is not None:
+            validate_info(state["baseline"])
+            require(state["baseline"].get("repository") == repo, "Backup baseline repository mismatch")
     github = github or GitHub()
-    # Verify repository access first: permission/network failures never mean absent.
-    github.api(f"repos/{repo}")
-    tag = release_tag(github, repo, info, allow_replace)
-    baseline = latest_baseline(github, repo)
+    prefix = f"repos/{repo}"
+    github.api(prefix)
+    commit = github.api(f"{prefix}/git/commits/{info['configSha']}")
+    require(isinstance(commit, dict) and commit.get("sha", "").lower() == info["configSha"].lower(),
+            "configSha commit is missing or mismatched")
+    endpoint = f"{prefix}/releases/tags/{quote(tag, safe='')}"
+    ref_endpoint = f"{prefix}/git/ref/tags/{quote(tag, safe='')}"
+    existing = github.api(endpoint, missing_ok=True)
+    ref = github.api(ref_endpoint, missing_ok=True)
+    require(allow_replace or (existing is None and ref is None),
+            f"Tag {tag!r} already exists; use --allow-replace to update the same canonical release")
+    if existing is not None:
+        require(existing.get("id") and existing.get("tag_name") == tag, "Invalid canonical release")
+        if state is not None:
+            require(state.get("releaseId") == existing["id"], "Backup release ID mismatch")
+        has_info = any(a.get("name") == "build-info.json" for a in existing.get("assets", []))
+        if has_info:
+            same_version(info, release_info(github, repo, existing))
+        else:
+            require(existing.get("draft") is True and state is not None,
+                    "Existing release missing build-info; restore --backup-dir for draft recovery")
+    recovery = state.get("baseline") if state else None
+    baseline = latest_baseline(github, repo, recovery, existing.get("id") if existing else None)
+    # A complete interrupted draft itself supplies identity/version when no Latest exists.
+    if baseline is None and existing is not None:
+        baseline = release_info(github, repo, existing) if state is None else state["info"]
     promotion_check(info, baseline, promote)
     plan = {"repository": repo, "tag": tag, "publish": publish_now, "promote": promote,
-            "revision": tag != info["versionName"], "attachments": names}
+            "replace": existing is not None, "backupDir": str(backup), "attachments": names}
     if not publish_now:
         return plan
     with tempfile.TemporaryDirectory(prefix="quarry-publish-") as directory:
         stage = Path(directory)
         for name in names:
             shutil.copy2(dist / name, stage / name)
-        if tag != info["versionName"]:
-            update = load_json(stage / "update.json")
-            base = f"https://github.com/{repo}/releases/download/{tag}"
-            update["zipUrl"] = f"{base}/Quarry-{info['versionName']}-release.zip"
-            update["changelog"] = f"{base}/RELEASE-NOTES.md"
-            write_json(stage / "update.json", update)
-        published_info = dict(info, releaseTag=tag)
-        write_json(stage / "build-info.json", published_info)
-        write_sums(stage)
-        # Recheck tag just before creation; an API conflict leaves original intact.
-        require(github.api(f"repos/{repo}/releases/tags/{quote(tag, safe='')}", missing_ok=True) is None
-                and github.api(f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}", missing_ok=True) is None,
-                f"Tag {tag!r} appeared during preflight; no changes made")
-        draft = github.api(f"repos/{repo}/releases", method="POST", payload={
-            "tag_name": tag, "target_commitish": info["configSha"], "name": f"Quarry {info['versionName']}",
-            "body": (stage / "RELEASE-NOTES.md").read_text(encoding="utf-8"),
-            "draft": True, "prerelease": False, "make_latest": "false"})
+        # Validate the immutable upload snapshot before any remote mutation.
+        verify_dist(stage)
+        current = github.api(endpoint, missing_ok=True)
+        require(current == existing, "Release changed during preflight; no changes made")
+        require(github.api(ref_endpoint, missing_ok=True) == ref, "Tag changed during preflight; no changes made")
+        if existing is not None:
+            backup.mkdir(parents=True, exist_ok=True)
+            if state is None:
+                assets_dir = backup / "assets"
+                assets_dir.mkdir(exist_ok=True)
+                for asset in existing.get("assets", []):
+                    name = safe_token(asset.get("name"), "backup asset filename")
+                    require(asset.get("id"), "Existing asset missing ID")
+                    data = github.api(f"{prefix}/releases/assets/{asset['id']}", binary=True)
+                    require(len(data) == asset.get("size"), f"Backup size mismatch: {name}")
+                    (assets_dir / name).write_bytes(data)
+                    if asset.get("digest"):
+                        require(asset["digest"] == f"sha256:{digest(assets_dir / name)}", f"Backup digest mismatch: {name}")
+                state = {"repository": repo, "tag": tag, "releaseId": existing["id"],
+                         "info": info, "baseline": baseline, "release": existing}
+            # Refresh the held high-water mark on every attempt, including retries.
+            state["baseline"] = baseline
+            write_json(state_path, state)
+            # Keep the baseline on disk BEFORE Latest becomes a draft.
+            draft = github.api(f"{prefix}/releases/{existing['id']}", method="PATCH", payload={"draft": True})
+        else:
+            draft = github.api(f"{prefix}/releases", method="POST", payload={
+                "tag_name": tag, "target_commitish": info["configSha"], "name": f"Quarry {tag}",
+                "body": (stage / "RELEASE-NOTES.md").read_text(encoding="utf-8"),
+                "draft": True, "prerelease": False, "make_latest": "false"})
+            require(isinstance(draft, dict) and draft.get("id"), "GitHub did not return draft release")
+            backup.mkdir(parents=True, exist_ok=True)
+            write_json(state_path, {"repository": repo, "tag": tag, "releaseId": draft["id"],
+                                    "info": info, "baseline": baseline})
         require(isinstance(draft, dict) and draft.get("id") and draft.get("draft") is True,
-                "GitHub did not return the newly created draft release")
+                "GitHub did not confirm draft release")
         release_id = draft["id"]
+        # No delete-release API: only assets of this already-drafted canonical ID.
+        for asset in draft.get("assets", []):
+            require(asset.get("id"), "Existing asset missing ID; draft retained")
+            github.api(f"{prefix}/releases/assets/{asset['id']}", method="DELETE")
+        if ref is not None:
+            github.api(f"{prefix}/git/refs/tags/{quote(tag, safe='')}", method="PATCH",
+                       payload={"sha": info["configSha"], "force": True})
+        else:
+            # Draft creation need not create a Git ref until publication.
+            github.api(f"{prefix}/git/refs", method="POST", payload={"ref": f"refs/tags/{tag}", "sha": info["configSha"]})
         github.upload(repo, tag, [stage / name for name in names])
-        uploaded = github.api(f"repos/{repo}/releases/{release_id}")
+        uploaded = github.api(f"{prefix}/releases/{release_id}")
         require(uploaded.get("draft") is True and uploaded.get("tag_name") == tag,
-                "Staging release changed while uploading; left untouched")
+                "Staging release changed while uploading; draft retained")
         assets = uploaded.get("assets", [])
         expected_sizes = {name: (stage / name).stat().st_size for name in names}
-        actual_sizes = {asset.get("name"): asset.get("size") for asset in assets if asset.get("state") == "uploaded"}
+        actual_sizes = {a.get("name"): a.get("size") for a in assets if a.get("state") == "uploaded"}
         require(len(assets) == len(names) and actual_sizes == expected_sizes,
                 "Draft attachment inventory/size mismatch; draft retained")
         for asset in assets:
-            server_digest = asset.get("digest")
-            if server_digest is not None:
-                require(server_digest == f"sha256:{digest(stage / asset['name'])}",
+            if asset.get("digest") is not None:
+                require(asset["digest"] == f"sha256:{digest(stage / asset['name'])}",
                         f"GitHub digest mismatch: {asset['name']}; draft retained")
-        # Our first draft makes releases nonempty in a bootstrap repository. If
-        # preflight had no baseline, ignore precisely this own draft, nothing else.
-        if baseline is None:
-            latest = github.api(f"repos/{repo}/releases/latest", missing_ok=True)
-            if latest is None:
-                releases = github.api(f"repos/{repo}/releases?per_page=100")
-                require(isinstance(releases, list) and len(releases) == 1
-                        and releases[0].get("id") == release_id and releases[0].get("draft") is True,
-                        "Releases changed during bootstrap; draft retained")
-                fresh_baseline = None
-            else:
-                fresh_baseline = latest_baseline(github, repo)
-        else:
-            fresh_baseline = latest_baseline(github, repo)
-            require(fresh_baseline is not None, "Latest baseline disappeared; draft retained")
+        fresh_baseline = latest_baseline(github, repo, baseline, release_id)
         promotion_check(info, fresh_baseline, promote)
-        result = github.api(f"repos/{repo}/releases/{release_id}", method="PATCH", payload={
-            "draft": False, "prerelease": False, "make_latest": "true" if promote else "false"})
+        result = github.api(f"{prefix}/releases/{release_id}", method="PATCH", payload={
+            "draft": False, "prerelease": False, "name": f"Quarry {tag}",
+            "body": (stage / "RELEASE-NOTES.md").read_text(encoding="utf-8"),
+            "make_latest": "true" if promote else "false"})
         require(isinstance(result, dict) and result.get("draft") is False,
                 "GitHub did not confirm release publication; inspect the draft")
         plan["url"] = result.get("html_url", f"https://github.com/{repo}/releases/tag/{tag}")
@@ -251,11 +302,12 @@ def main(argv=None):
     parser.add_argument("--dist", required=True, type=Path)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--publish", action="store_true", help="perform mutations; default only prints a read-only plan")
-    parser.add_argument("--allow-replace", action="store_true", help="publish a NEW revision tag, never overwrite old assets")
-    parser.add_argument("--promote", action="store_true", help="explicitly request latest, gated by identity and strictly higher code")
+    parser.add_argument("--allow-replace", action="store_true", help="update the existing canonical tag/release in place")
+    parser.add_argument("--promote", action="store_true", help="request Latest with identity and non-regressing versionCode checks")
+    parser.add_argument("--backup-dir", type=Path, help="persistent recovery directory; retain across CI runs")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(publish(args.dist, args.repo, args.publish, args.allow_replace, args.promote), indent=2))
+        print(json.dumps(publish(args.dist, args.repo, args.publish, args.allow_replace, args.promote, backup_dir=args.backup_dir), indent=2))
         return 0
     except (ReleaseError, OSError, ValueError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)

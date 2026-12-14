@@ -28,7 +28,7 @@ def main():
     data = {'upstreamRef': ref, 'upstreamSha': revision,
             'configSha': os.environ.get('GITHUB_SHA', ''),
             'buildRun': os.environ.get('GITHUB_RUN_ID', 'local'),
-            'identityMode': os.environ.get('IDENTITY_MODE', 'compat')}
+            'identityMode': 'minimal'}
     args.output.write_text(json.dumps(data, indent=2) + '\n')
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as f:

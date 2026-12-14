@@ -33,30 +33,51 @@ SIGNER = hashlib.sha256(b"certificate").hexdigest()
 
 
 class FakeGitHub:
-    """Stateful gh mock; records all mutations and materializes uploaded sizes."""
+    """Offline canonical GitHub lifecycle with asset bytes and persistent drafts."""
     def __init__(self, baseline=None, existing=False, releases_without_latest=False):
         self.baseline = copy.deepcopy(baseline)
-        self.existing = existing
         self.releases_without_latest = releases_without_latest
         self.calls = []
         self.uploaded = {}
         self.draft = None
+        self.ref = {"object": {"sha": "a" * 40}} if existing else None
         self.upload_failure = False
         self.bad_inventory = False
         self.bad_digest = False
         self.before_publish = None
+        self.asset_bytes = {}
+        if existing:
+            info = copy.deepcopy(baseline)
+            info.update(versionName="v1.2.3", versionCode=20)
+            data = json.dumps(info).encode()
+            self.asset_bytes[8] = data
+            self.draft = {"id": 99, "tag_name": "v1.2.3", "draft": False, "prerelease": False,
+                          "assets": [self.asset(8, "build-info.json", data)]}
+
+    def asset(self, ident, name, data):
+        return {"id": ident, "name": name, "size": len(data), "state": "uploaded",
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
 
     def api(self, endpoint, method="GET", payload=None, missing_ok=False, binary=False):
         self.calls.append((endpoint, method, copy.deepcopy(payload)))
         suffix = endpoint.removeprefix("repos/owner/project")
+        if suffix == "":
+            return {"full_name": "owner/project"}
+        if suffix.startswith("/git/commits/"):
+            return {"sha": suffix.rsplit("/", 1)[1]}
         if method == "POST" and suffix == "/releases":
             self.draft = dict(payload, id=99, assets=[])
             return copy.deepcopy(self.draft)
-        if method == "PATCH":
+        if method in ("PATCH", "POST") and suffix.startswith("/git/refs"):
+            self.ref = {"object": {"sha": payload["sha"]}}
+            return copy.deepcopy(self.ref)
+        if method == "PATCH" and suffix == "/releases/99":
             self.draft.update(payload)
-            return dict(self.draft, html_url="https://example.test/release")
-        if suffix == "":
-            return {"full_name": "owner/project"}
+            return dict(copy.deepcopy(self.draft), html_url="https://example.test/release")
+        if method == "DELETE" and suffix.startswith("/releases/assets/"):
+            ident = int(suffix.rsplit("/", 1)[1])
+            self.draft["assets"] = [a for a in self.draft["assets"] if a["id"] != ident]
+            return None
         if suffix == "/releases/latest":
             if self.before_publish and self.draft:
                 self.before_publish(self)
@@ -66,15 +87,16 @@ class FakeGitHub:
                     "assets": [{"id": 7, "name": "build-info.json"}]}
         if suffix == "/releases/assets/7":
             return json.dumps(self.baseline).encode()
+        if suffix.startswith("/releases/assets/"):
+            return self.asset_bytes[int(suffix.rsplit("/", 1)[1])]
         if suffix.startswith("/releases?"):
             if self.releases_without_latest:
                 return [{"id": 5, "draft": False}]
             return [copy.deepcopy(self.draft)] if self.draft else []
-        if suffix.startswith("/releases/tags/") or suffix.startswith("/git/ref/tags/"):
-            tag = suffix.split("/tags/", 1)[1]
-            if self.existing and tag == "v1.2.3":
-                return {"id": 1, "draft": False}
-            return None
+        if suffix.startswith("/releases/tags/"):
+            return copy.deepcopy(self.draft)
+        if suffix.startswith("/git/ref/tags/"):
+            return copy.deepcopy(self.ref)
         if suffix == "/releases/99":
             result = copy.deepcopy(self.draft)
             if self.bad_inventory:
@@ -89,12 +111,15 @@ class FakeGitHub:
         if self.upload_failure:
             raise collector.ReleaseError("upload failed")
         self.uploaded = {p.name: p.read_bytes() for p in paths}
-        self.draft["assets"] = [{"name": p.name, "size": p.stat().st_size,
-                                 "state": "uploaded", "digest": "sha256:" + collector.digest(p)} for p in paths]
+        self.draft["assets"] = []
+        for ident, p in enumerate(paths, 100):
+            data = p.read_bytes()
+            self.asset_bytes[ident] = data
+            self.draft["assets"].append(self.asset(ident, p.name, data))
 
     @property
     def mutations(self):
-        return [call for call in self.calls if call[1] in ("POST", "PATCH") or call[0] == "upload"]
+        return [c for c in self.calls if c[1] in ("POST", "PATCH", "DELETE") or c[0] == "upload"]
 
 
 class ReleaseFixture(unittest.TestCase):
@@ -167,7 +192,8 @@ class ReleaseFixture(unittest.TestCase):
         return info
 
     def assert_not_published(self, gh):
-        self.assertFalse(any(method == "PATCH" for _, method, _ in gh.calls))
+        self.assertFalse(any(method == "PATCH" and payload.get("draft") is False
+                             for _, method, payload in gh.calls))
 
 
 class CollectorTests(ReleaseFixture):
@@ -335,21 +361,23 @@ class CollectorTests(ReleaseFixture):
 class PublisherTests(ReleaseFixture):
     def setUp(self):
         super().setUp()
+        self.provenance["identityMode"] = "minimal"
+        collector.write_json(self.raw / "provenance.json", self.provenance)
+        collector.write_json(self.raw / "patch-report.json", {"mode": "minimal", "upstreamSha": "a" * 40})
         self.info = self.collect()
 
     def publish(self, gh, **kwargs):
         return publisher.publish(self.dist, "owner/project", github=gh, **kwargs)
 
-    def test_minimal_identity_never_publishes(self):
-        info_path = self.dist / "build-info.json"
-        info = collector.load_json(info_path)
-        info["identityMode"] = "minimal"
-        collector.write_json(info_path, info)
-        collector.write_sums(self.dist)
-        gh = FakeGitHub(self.baseline())
-        with self.assertRaisesRegex(collector.ReleaseError, "artifact-only"):
-            self.publish(gh, publish_now=True)
-        self.assertEqual(gh.calls, [])
+    def test_only_minimal_identity_publishes(self):
+        for mode in ("stable", "custom", None):
+            info = dict(self.info, identityMode=mode)
+            collector.write_json(self.dist / "build-info.json", info)
+            collector.write_sums(self.dist)
+            gh = FakeGitHub(self.baseline())
+            with self.subTest(mode=mode), self.assertRaisesRegex(collector.ReleaseError, "identityMode=minimal"):
+                self.publish(gh, publish_now=True)
+            self.assertEqual(gh.calls, [])
 
     def test_default_preflight_has_no_mutations(self):
         gh = FakeGitHub(self.baseline())
@@ -361,25 +389,33 @@ class PublisherTests(ReleaseFixture):
 
     def test_formal_tag_collision_preserves_everything(self):
         gh = FakeGitHub(self.baseline(), existing=True)
-        with self.assertRaisesRegex(collector.ReleaseError, "CI test artifacts"):
+        with self.assertRaisesRegex(collector.ReleaseError, "--allow-replace"):
             self.publish(gh, publish_now=True)
         self.assertEqual(gh.mutations, [])
 
-    def test_explicit_replacement_is_new_revision_not_old_draft(self):
+    def test_explicit_replacement_updates_same_release_and_tag_idempotently(self):
         gh = FakeGitHub(self.baseline(), existing=True)
         original = (self.dist / "update.json").read_bytes()
-        plan = self.publish(gh, publish_now=True, allow_replace=True)
-        self.assertEqual(plan["tag"], "v1.2.3-quarry-1234-2")
-        self.assertEqual(gh.draft["tag_name"], plan["tag"])
-        self.assertEqual(gh.draft["make_latest"], "false")
-        update = json.loads(gh.uploaded["update.json"])
-        self.assertIn("/v1.2.3-quarry-1234-2/", update["zipUrl"])
-        self.assertEqual(json.loads(gh.uploaded["build-info.json"])["releaseTag"], plan["tag"])
+        for _ in range(2):
+            plan = self.publish(gh, publish_now=True, allow_replace=True)
+            self.assertEqual(plan["tag"], "v1.2.3")
+            self.assertTrue(plan["replace"])
+            self.assertEqual(gh.draft["id"], 99)
+            self.assertFalse(gh.draft["draft"])
+            self.assertEqual(gh.ref["object"]["sha"], self.provenance["configSha"])
+            self.assertEqual(gh.uploaded["update.json"], original)
+        self.assertFalse(any(method == "POST" and endpoint.endswith("/releases") for endpoint, method, _ in gh.calls))
+        self.assertFalse(any("-quarry-" in endpoint for endpoint, _, _ in gh.calls))
         self.assertEqual((self.dist / "update.json").read_bytes(), original)
+        backups = list((self.root / "dist.publish-backup" / "v1.2.3" / "assets").iterdir())
+        self.assertEqual([p.name for p in backups], ["build-info.json"])
         for line in gh.uploaded["SHA256SUMS.txt"].decode().splitlines():
             checksum, name = line.split("  ")
             self.assertEqual(hashlib.sha256(gh.uploaded[name]).hexdigest(), checksum)
-        self.assertEqual([method for _, method, _ in gh.calls if method in ("POST", "PATCH")], ["POST", "PATCH"])
+        calls = gh.mutations
+        self.assertEqual(calls[0][2], {"draft": True})
+        self.assertEqual(calls[1][1], "DELETE")
+        self.assertEqual(calls[2][2], {"sha": self.provenance["configSha"], "force": True})
 
     def test_all_assets_uploaded_before_publication(self):
         gh = FakeGitHub(self.baseline())
@@ -388,8 +424,10 @@ class PublisherTests(ReleaseFixture):
         self.assertEqual(mutation_calls[0][1], "POST")
         self.assertIs(mutation_calls[0][2]["draft"], True)
         self.assertEqual(mutation_calls[0][2]["target_commitish"], self.provenance["configSha"])
-        self.assertEqual(mutation_calls[1][0], "upload")
-        self.assertEqual(mutation_calls[-1][2], {"draft": False, "prerelease": False, "make_latest": "true"})
+        self.assertEqual(mutation_calls[1][2], {"ref": "refs/tags/v1.2.3", "sha": self.provenance["configSha"]})
+        self.assertEqual(mutation_calls[2][0], "upload")
+        self.assertIs(mutation_calls[-1][2]["draft"], False)
+        self.assertEqual(mutation_calls[-1][2]["make_latest"], "true")
         self.assertEqual(set(gh.uploaded), {p.name for p in self.dist.iterdir()})
 
     def test_older_and_equal_versions_nonlatest_but_not_promotable(self):
@@ -479,17 +517,103 @@ class PublisherTests(ReleaseFixture):
         with self.assertRaisesRegex(collector.ReleaseError, "differs"):
             publisher.publish(self.dist, "other/project", github=FakeGitHub())
 
-    def test_revision_collision_fails(self):
+    def test_canonical_release_tag_must_match_version_name(self):
+        collector.write_json(self.dist / "build-info.json", dict(self.info, releaseTag="different"))
+        collector.write_sums(self.dist)
+        gh = FakeGitHub()
+        with self.assertRaisesRegex(collector.ReleaseError, "releaseTag must equal"):
+            self.publish(gh, publish_now=True)
+        self.assertEqual(gh.calls, [])
+
+    def test_same_version_equal_code_can_promote_compat_baseline(self):
+        gh = FakeGitHub(self.baseline(code=20, versionName=self.version, identityMode="compat"), existing=True)
+        self.publish(gh, publish_now=True, allow_replace=True, promote=True)
+        self.assertEqual(gh.draft["tag_name"], self.version)
+        self.assertEqual(gh.draft["make_latest"], "true")
+
+    def test_replacement_identity_and_code_must_match_before_mutation(self):
+        for changes in ({"packageName": "different.app"}, {"signerSha256": "0" * 64},
+                        {"versionCode": 21}, {"versionName": "v9"}):
+            gh = FakeGitHub(self.baseline(), existing=True)
+            previous = json.loads(gh.asset_bytes[8])
+            previous.update(changes)
+            gh.asset_bytes[8] = json.dumps(previous).encode()
+            with self.subTest(changes=changes), self.assertRaises(collector.ReleaseError):
+                self.publish(gh, publish_now=True, allow_replace=True)
+            self.assertEqual(gh.mutations, [])
+
+    def test_commit_must_exist_before_mutations(self):
         gh = FakeGitHub(self.baseline(), existing=True)
         original = gh.api
         def api(endpoint, **kwargs):
-            if endpoint.endswith("v1.2.3-quarry-1234-2"):
-                return {"id": 3}
+            if "/git/commits/" in endpoint:
+                raise collector.ReleaseError("HTTP 404 commit missing")
             return original(endpoint, **kwargs)
         gh.api = api
-        with self.assertRaisesRegex(collector.ReleaseError, "Revision tag"):
+        with self.assertRaisesRegex(collector.ReleaseError, "commit missing"):
             self.publish(gh, publish_now=True, allow_replace=True)
         self.assertEqual(gh.mutations, [])
+
+    def test_update_upload_interrupted_then_rerun_reuses_draft(self):
+        gh = FakeGitHub(self.baseline(code=20, versionName=self.version), existing=True)
+        gh.upload_failure = True
+        with self.assertRaisesRegex(collector.ReleaseError, "upload failed"):
+            self.publish(gh, publish_now=True, allow_replace=True, promote=True)
+        self.assertTrue(gh.draft["draft"])
+        self.assertEqual(gh.draft["assets"], [])
+        gh.baseline = None  # Drafting Latest leaves no live baseline.
+        gh.upload_failure = False
+        self.publish(gh, publish_now=True, allow_replace=True, promote=True)
+        self.assertFalse(gh.draft["draft"])
+        self.assertEqual(gh.draft["id"], 99)
+        self.assertFalse(any(m == "POST" and e.endswith("/releases") for e, m, _ in gh.calls))
+        self.assertFalse(any(m == "DELETE" and "/releases/assets/" not in e for e, m, _ in gh.calls))
+
+    def test_drafting_latest_holds_newer_baseline_against_downgrade(self):
+        gh = FakeGitHub(self.baseline(code=30), existing=True)
+        def reveal_old(github):
+            if github.draft["draft"]:
+                github.baseline = self.baseline(code=10)
+        gh.before_publish = reveal_old
+        # An older nonlatest update is permitted, but the saved high-water mark
+        # prevents a later retry from promoting it after Latest disappears.
+        self.publish(gh, publish_now=True, allow_replace=True)
+        gh.baseline = None
+        gh.draft["draft"] = True
+        gh.draft["assets"] = []
+        gh.before_publish = None
+        mutations_before = len(gh.mutations)
+        with self.assertRaisesRegex(collector.ReleaseError, "Latest promotion requires"):
+            self.publish(gh, publish_now=True, allow_replace=True, promote=True)
+        self.assertEqual(len(gh.mutations), mutations_before)
+
+    def test_complete_draft_can_resume_without_backup(self):
+        gh = FakeGitHub(self.baseline(), existing=True)
+        gh.baseline = None
+        gh.draft["draft"] = True
+        self.publish(gh, publish_now=True, allow_replace=True, promote=True)
+        self.assertFalse(gh.draft["draft"])
+
+    def test_partial_draft_without_backup_fails_before_mutation(self):
+        gh = FakeGitHub(self.baseline(), existing=True)
+        gh.draft["draft"] = True
+        gh.draft["assets"] = []
+        with self.assertRaisesRegex(collector.ReleaseError, "restore --backup-dir"):
+            self.publish(gh, publish_now=True, allow_replace=True)
+        self.assertEqual(gh.mutations, [])
+
+    def test_replacement_preflight_does_not_create_backup(self):
+        gh = FakeGitHub(self.baseline(), existing=True)
+        plan = self.publish(gh, allow_replace=True)
+        self.assertEqual(gh.mutations, [])
+        self.assertFalse(Path(plan["backupDir"]).exists())
+
+    def test_cli_defaults_to_read_only_plan(self):
+        with mock.patch.object(publisher, "publish", return_value={}) as publish:
+            self.assertEqual(publisher.main(["--dist", str(self.dist), "--repo", "owner/project",
+                                             "--allow-replace", "--backup-dir", str(self.root / "backup")]), 0)
+        self.assertEqual(publish.call_args.args[2:5], (False, True, False))
+        self.assertEqual(publish.call_args.kwargs["backup_dir"], self.root / "backup")
 
     def test_api_access_failure_never_creates_release(self):
         gh = FakeGitHub()

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Bounded branding patches. Minimal mode preserves upstream code namespaces.
 
-Compatibility mode retains the published Java/AIDL identity until device migration
-has been tested. Both modes leave upstream dependency/toolchain versions intact.
+Only minimal mode is supported. Upstream dependency/toolchain versions remain intact.
 """
 import argparse
 import hashlib
@@ -144,7 +143,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parent.parent / 'branding.properties')
-    parser.add_argument('--mode', choices=['compat', 'minimal'], default='compat')
+    parser.add_argument('--mode', choices=['minimal'], default='minimal')
     parser.add_argument('--java', default='21')
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
@@ -156,40 +155,16 @@ def main():
     if (root / '.quarry-patched').exists():
         raise PatchError('source already patched; use a pristine checkout')
     before = snapshot(root)
-    if args.mode == 'compat':
-        # Tested installed identity. Bounded legacy adapter is kept for migration.
-        import legacy_branding
-        b = legacy_branding.load_branding(args.config.resolve().parent)
-        for p in files(root):
-            if p.suffix not in ('.kt', '.java', '.aidl', '.kts', '.xml', '.sh', '.pro', '.cpp', '.h', '.c'):
-                continue
-            text = p.read_text(); new = text
-            # No label/archive/author formatting-sensitive replacements here.
-            for old, value in b.replacements():
-                new = new.replace(old, value)
-            if new != text:
-                p.write_text(new)
-        legacy_branding.move_package_dirs(root, b, False)
-        # Runtime tokens are already converted; rename asset and edit metadata separately.
-        legacy_branding.rename_assets(root, b, False)
-        # Fail before compilation if critical runtime package replacement was missed.
-        if cfg['appId'] not in (root/'build.gradle.kts').read_text():
-            raise PatchError('compat application identity did not apply')
-        z = root / 'zygote/build.gradle.kts'
-        text = z.read_text()
-        text = replace(text, r'(?m)^(\s*updateJson\s*=\s*)"[^"\n]*"', lambda m: m[1] + json.dumps(cfg['moduleUpdateJson']), 'module updateJson')
-        z.write_text(text)
-    else:
-        patch_minimal(root, cfg)
-        patch_runtime(root, cfg)
-        alias_compatibility(root, cfg)
+    patch_minimal(root, cfg)
+    patch_runtime(root, cfg)
+    alias_compatibility(root, cfg)
     patch_label(root, cfg)
     # Check runtime configuration semantically, not by Gradle source formatting.
     ET.parse(root / 'app/src/main/AndroidManifest.xml')
     labels = ET.parse(root / 'app/src/main/res/values/strings.xml')
     if not any(n.attrib.get('name') == 'app_name' and n.text == cfg['appLabel'] for n in labels.getroot()):
         raise PatchError('postcheck: app_name label mismatch')
-    expected_namespace = UPSTREAM if args.mode == 'minimal' else cfg['appId']
+    expected_namespace = UPSTREAM
     if not re.search(r'val\s+appPackageName\s*=\s*"' + re.escape(expected_namespace) + '"', (root/'build.gradle.kts').read_text()):
         raise PatchError('postcheck: upstream appPackageName configuration changed')
     module = (root/'zygote/build.gradle.kts').read_text()
@@ -215,7 +190,7 @@ def main():
     report = {'mode': args.mode, 'changedTrackedFiles': [p for p in before if before[p] != after.get(p)],
               'gitStatus': status.splitlines(), 'upstreamSha': subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),
               'preserved': ['dependencies', 'gradle wrapper', 'version calculation', 'archive naming'],
-              'deviceMigrationVerified': False if args.mode == 'minimal' else None}
+              'deviceMigrationVerified': False}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + '\n')
     (root / '.quarry-patched').touch()
