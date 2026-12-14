@@ -1,0 +1,151 @@
+name: Build upstream Quarry
+run-name: "Quarry upstream build #${{ github.run_number }}"
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag or commit (empty = latest release)'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'scripts/**'
+      - 'branding.properties'
+permissions:
+  contents: write
+concurrency:
+  group: quarry-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@v7
+        with:
+          path: config
+          persist-credentials: false
+      - name: Resolve upstream version
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          ref="$REQUESTED_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api repos/frknkrc44/HMA-OSS/releases/latest --jq .tag_name)
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Checkout pristine upstream sources
+        uses: actions/checkout@v7
+        with:
+          repository: frknkrc44/HMA-OSS
+          ref: ${{ steps.upstream.outputs.ref }}
+          path: source
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Record upstream master for version calculation
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # Version must be derived from the selected upstream revision, not our CI history.
+          git update-ref refs/remotes/origin/master HEAD
+          echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Apply package name and launcher icon
+        run: |
+          set -euo pipefail
+          cp config/branding.properties source/branding.properties
+          python3 config/scripts/apply_branding.py --root source
+          python3 config/scripts/apply_branding.py --root source --check
+      - name: Configure persistent signing identity
+        working-directory: source
+        env:
+          KEYSTORE_B64: ${{ secrets.FORK_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
+          SIGN_ALIAS: ${{ secrets.FORK_KEY_ALIAS }}
+          SIGN_PASSWORD: ${{ secrets.FORK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_B64 STORE_PASSWORD SIGN_ALIAS SIGN_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing signing secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/quarry.jks"
+          keytool -list -keystore "$RUNNER_TEMP/quarry.jks" -storepass:env STORE_PASSWORD -alias "$SIGN_ALIAS" >/dev/null
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          def escape(value):
+              return value.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('=', '\\=').replace(':', '\\:').replace(' ', '\\ ')
+          values = {
+              'officialBuild': 'true',
+              'fileDir': os.environ['RUNNER_TEMP'] + '/quarry.jks',
+              'storePassword': os.environ['STORE_PASSWORD'],
+              'keyAlias': os.environ['SIGN_ALIAS'],
+              'keyPassword': os.environ['SIGN_PASSWORD'],
+          }
+          Path('local.properties').write_text(''.join(f'{k}={escape(v)}\n' for k, v in values.items()))
+          PY
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v6
+      - name: Build signed APKs and Zygisk modules
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease :app:assembleDebug :zygote:assemble --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Verify and collect packages
+        env:
+          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
+        run: python3 config/scripts/collect_release.py
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: Quarry-packages
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 -c 'import json; print(json.load(open("dist/build-info.json"))["versionName"])')
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Quarry $tag" --notes-file dist/RELEASE-NOTES.md
+          fi
+          gh release upload "$tag" dist/* --clobber
+          gh release edit "$tag" --notes-file dist/RELEASE-NOTES.md --latest
+          echo "### [Download Quarry $tag](https://github.com/$GH_REPO/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Save build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-diagnostics
+          path: |
+            build.log
+            source/**/build/reports/
+            source/**/build/outputs/mapping/
+          if-no-files-found: ignore
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/quarry.jks" source/local.properties

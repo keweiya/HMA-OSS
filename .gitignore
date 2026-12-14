@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+source/
+dist/
+build.log
+local.properties
+*.jks
+*.keystore
